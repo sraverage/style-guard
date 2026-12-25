@@ -56,3 +56,9 @@ diretorios_ignorados = ["migrations"]
 ```bash
 pytest -v tests/test_style_guard.py
 ```
+
+## GitHub App em Producao (Cloud Run) e Aviso para IAs
+
+Este repositorio alimenta automaticamente o GitHub App `style-guard-sraverage` (instalado em todos os repositorios de `sraverage`), com **auto-fix deterministico** (`SG005` e `[style-guard.renomeacoes_sg006]`) e **deploy automatico** via `.github/workflows/deploy-cloud-run.yml` a cada push na `main`.
+
+Antes de alterar regras ou contratos neste repositorio (humanos ou IAs), leia [AGENTS.md](AGENTS.md).

@@ -11,6 +11,8 @@ import sys
 import time
 import urllib.error
 
+from corretor_deterministico import aplicar_correcoes_deterministicas
+from git_diff import extrair_linhas_alteradas_de_patch
 from github_app.analisador_pr import ArquivoPullRequest, analisar_arquivos_pull_request
 from github_app.assinatura import validar_assinatura_webhook
 from github_app.cliente_github import ClienteGitHubApp
@@ -21,6 +23,7 @@ from style_guard import arquivo_suportado
 ACOES_PR_SUPORTADAS: frozenset[str] = frozenset({"opened", "synchronize", "reopened"})
 MAXIMO_BYTES_PAYLOAD = 2 * 1024 * 1024
 PORTA_PADRAO = 8080
+MARCADOR_COMMIT_AUTOFIX = "[style-guard-autofix]"
 
 
 @dataclass(frozen=True)
@@ -34,11 +37,13 @@ class ConfiguracaoServidor:
     dataset_bigquery: str
     tabela_bigquery: str
     porta: int = PORTA_PADRAO
+    auto_fix_habilitado: bool = False
 
     @classmethod
     def carregar_de_ambiente(cls) -> "ConfiguracaoServidor":
         """Carrega configuracao do servidor a partir de os.environ."""
         porta_texto = os.environ.get("PORT", str(PORTA_PADRAO))
+        auto_fix_texto = os.environ.get("AUTO_FIX_ENABLED", "false").strip().lower()
         return cls(
             identificador_app=os.environ.get("GITHUB_APP_ID", "").strip(),
             chave_privada_pem=os.environ.get("GITHUB_PRIVATE_KEY", ""),
@@ -47,6 +52,7 @@ class ConfiguracaoServidor:
             dataset_bigquery=os.environ.get("BIGQUERY_DATASET", "").strip(),
             tabela_bigquery=os.environ.get("BIGQUERY_TABLE", "").strip(),
             porta=int(porta_texto),
+            auto_fix_habilitado=auto_fix_texto in ("1", "true", "yes", "sim"),
         )
 
 
@@ -63,8 +69,21 @@ def _carregar_configuracao_do_repositorio(cliente_github: ClienteGitHubApp, repo
     return carregar_configuracao_de_toml(conteudo_toml, origem_descricao=NOME_ARQUIVO_CONFIGURACAO)
 
 
-def _extrair_contexto_pull_request(carga_json: dict[str, object]) -> tuple[str, int, str, int, str]:
-    """Extrai e valida os campos essenciais de um evento pull_request do GitHub."""
+@dataclass(frozen=True)
+class _ContextoPullRequest:
+    """Metadados normalizados extraidos de um evento pull_request do GitHub."""
+
+    repositorio_completo: str
+    numero_pr: int
+    commit_sha: str
+    identificador_instalacao: int
+    acao_pr: str
+    nome_branch: str
+    mesmo_repositorio: bool
+
+
+def _extrair_contexto_pull_request(carga_json: dict[str, object]) -> _ContextoPullRequest:
+    """Extrai metadados essenciais do pull_request incluindo branch e flag de mesmo repositorio."""
     acao_pr = carga_json.get("action")
     repositorio = carga_json.get("repository")
     pull_request = carga_json.get("pull_request")
@@ -78,6 +97,10 @@ def _extrair_contexto_pull_request(carga_json: dict[str, object]) -> tuple[str, 
     cabeca_pr = pull_request.get("head")
     identificador_instalacao = instalacao.get("id")
     commit_sha = cabeca_pr.get("sha") if isinstance(cabeca_pr, dict) else None
+    nome_branch = cabeca_pr.get("ref") if isinstance(cabeca_pr, dict) else ""
+    repo_cabeca = cabeca_pr.get("repo") if isinstance(cabeca_pr, dict) else None
+    nome_repo_cabeca = repo_cabeca.get("full_name") if isinstance(repo_cabeca, dict) else None
+    mesmo_repositorio = nome_repo_cabeca is None or nome_repo_cabeca == repositorio_completo
 
     if (
         not isinstance(repositorio_completo, str)
@@ -87,11 +110,84 @@ def _extrair_contexto_pull_request(carga_json: dict[str, object]) -> tuple[str, 
     ):
         raise ValueError("Tipos invalidos nos metadados do Pull Request.")
 
-    return repositorio_completo, numero_pr, commit_sha, identificador_instalacao, acao_pr
+    return _ContextoPullRequest(
+        repositorio_completo=repositorio_completo,
+        numero_pr=numero_pr,
+        commit_sha=commit_sha,
+        identificador_instalacao=identificador_instalacao,
+        acao_pr=acao_pr,
+        nome_branch=nome_branch if isinstance(nome_branch, str) else "",
+        mesmo_repositorio=mesmo_repositorio,
+    )
+
+
+def _tentar_aplicar_autofix(cliente_ativo: ClienteGitHubApp, repositorio_completo: str, commit_sha: str, nome_branch: str, arquivos_para_analise: list[ArquivoPullRequest], shas_blobs: dict[str, str], configuracao_repo: ConfiguracaoStyleGuard, token_instalacao: str) -> tuple[list[ArquivoPullRequest], str, list[str]]:
+    """Aplica correcoes deterministicas seguras e commita diretamente na branch do PR."""
+    if not nome_branch:
+        return arquivos_para_analise, commit_sha, []
+
+    mensagem_head = cliente_ativo.obter_mensagem_commit(repositorio_completo, commit_sha, token_instalacao)
+    if MARCADOR_COMMIT_AUTOFIX in mensagem_head:
+        return arquivos_para_analise, commit_sha, []
+
+    arquivos_atualizados: list[ArquivoPullRequest] = []
+    alteracoes_totais: list[str] = []
+    commit_final = commit_sha
+
+    for arquivo_pr in arquivos_para_analise:
+        sha_blob = shas_blobs.get(arquivo_pr.caminho_relativo)
+        if sha_blob is None:
+            arquivos_atualizados.append(arquivo_pr)
+            continue
+
+        linhas_alteradas = (
+            extrair_linhas_alteradas_de_patch(arquivo_pr.texto_patch)
+            if arquivo_pr.texto_patch is not None
+            else None
+        )
+        correcao = aplicar_correcoes_deterministicas(
+            caminho_arquivo=Path(arquivo_pr.caminho_relativo),
+            conteudo_fonte=arquivo_pr.conteudo_fonte,
+            linhas_alteradas=linhas_alteradas,
+            configuracao=configuracao_repo,
+        )
+        if not correcao.alteracoes_aplicadas:
+            arquivos_atualizados.append(arquivo_pr)
+            continue
+
+        resumo_mudancas = "; ".join(correcao.alteracoes_aplicadas)
+        mensagem_commit = f"style: corrige violacoes deterministicas {MARCADOR_COMMIT_AUTOFIX}\n\n{resumo_mudancas}"
+        try:
+            commit_final = cliente_ativo.atualizar_arquivo_branch(
+                repositorio_completo=repositorio_completo,
+                caminho_arquivo=arquivo_pr.caminho_relativo,
+                conteudo_novo=correcao.codigo_corrigido,
+                sha_blob_atual=sha_blob,
+                nome_branch=nome_branch,
+                mensagem_commit=mensagem_commit,
+                token_instalacao=token_instalacao,
+            )
+        except urllib.error.HTTPError as erro_http:
+            if erro_http.code in (403, 409, 422):
+                print(f"style-guard-app aviso: auto-fix nao commitado em {arquivo_pr.caminho_relativo} (HTTP {erro_http.code})", file=sys.stderr)
+                arquivos_atualizados.append(arquivo_pr)
+                continue
+            raise
+
+        alteracoes_totais.extend(f"{arquivo_pr.caminho_relativo}: {descricao}" for descricao in correcao.alteracoes_aplicadas)
+        arquivos_atualizados.append(
+            ArquivoPullRequest(
+                caminho_relativo=arquivo_pr.caminho_relativo,
+                conteudo_fonte=correcao.codigo_corrigido,
+                texto_patch=None,
+            )
+        )
+
+    return arquivos_atualizados, commit_final, alteracoes_totais
 
 
 def processar_evento_webhook(evento_github: str, carga_json: dict[str, object], configuracao_servidor: ConfiguracaoServidor, cliente_github: ClienteGitHubApp | None = None, registrador_metricas: Callable[[RegistroExecucaoPullRequest], bool] | None = None) -> tuple[int, dict[str, object]]:
-    """Orquestra validacao, analise do PR, Check Run e metrica no BigQuery."""
+    """Orquestra validacao, analise do PR, auto-fix deterministico, Check Run e metrica no BigQuery."""
     if evento_github == "ping":
         return 200, {"status": "pong"}
 
@@ -99,7 +195,14 @@ def processar_evento_webhook(evento_github: str, carga_json: dict[str, object], 
     if evento_github != "pull_request" or acao_bruta not in ACOES_PR_SUPORTADAS:
         return 202, {"status": "ignorado", "evento": evento_github, "acao": acao_bruta}
 
-    repositorio_completo, numero_pr, commit_sha, identificador_instalacao, acao_pr = _extrair_contexto_pull_request(carga_json)
+    contexto = _extrair_contexto_pull_request(carga_json)
+    repositorio_completo = contexto.repositorio_completo
+    numero_pr = contexto.numero_pr
+    commit_sha = contexto.commit_sha
+    identificador_instalacao = contexto.identificador_instalacao
+    acao_pr = contexto.acao_pr
+    nome_branch = contexto.nome_branch
+    mesmo_repositorio = contexto.mesmo_repositorio
     instante_inicio = time.monotonic()
 
     cliente_ativo = cliente_github or ClienteGitHubApp(
@@ -120,20 +223,23 @@ def processar_evento_webhook(evento_github: str, carga_json: dict[str, object], 
         token_instalacao=token_instalacao,
     )
     arquivos_para_analise: list[ArquivoPullRequest] = []
+    shas_blobs: dict[str, str] = {}
     for item_arquivo in arquivos_listados:
         caminho_arquivo = item_arquivo.get("filename")
         if not isinstance(caminho_arquivo, str):
             continue
         if not arquivo_suportado(Path(caminho_arquivo), configuracao_repo):
             continue
-        conteudo_fonte = cliente_ativo.baixar_conteudo_arquivo(
+        par_arquivo = cliente_ativo.baixar_arquivo_com_sha(
             repositorio_completo=repositorio_completo,
             caminho_arquivo=caminho_arquivo,
             referencia_git=commit_sha,
             token_instalacao=token_instalacao,
         )
-        if conteudo_fonte is None:
+        if par_arquivo is None:
             continue
+        conteudo_fonte, sha_blob = par_arquivo
+        shas_blobs[caminho_arquivo] = sha_blob
         texto_patch = item_arquivo.get("patch")
         arquivos_para_analise.append(
             ArquivoPullRequest(
@@ -144,9 +250,26 @@ def processar_evento_webhook(evento_github: str, carga_json: dict[str, object], 
         )
 
     resultado_analise = analisar_arquivos_pull_request(arquivos_para_analise, configuracao_repo)
+    correcoes_aplicadas: list[str] = []
+    commit_final = commit_sha
+
+    if configuracao_servidor.auto_fix_habilitado and mesmo_repositorio and resultado_analise.violacoes:
+        arquivos_corrigidos, commit_final, correcoes_aplicadas = _tentar_aplicar_autofix(
+            cliente_ativo=cliente_ativo,
+            repositorio_completo=repositorio_completo,
+            commit_sha=commit_sha,
+            nome_branch=nome_branch,
+            arquivos_para_analise=arquivos_para_analise,
+            shas_blobs=shas_blobs,
+            configuracao_repo=configuracao_repo,
+            token_instalacao=token_instalacao,
+        )
+        if correcoes_aplicadas:
+            resultado_analise = analisar_arquivos_pull_request(arquivos_corrigidos, configuracao_repo)
+
     identificador_check_run = cliente_ativo.publicar_check_run(
         repositorio_completo=repositorio_completo,
-        commit_sha=commit_sha,
+        commit_sha=commit_final,
         resultado=resultado_analise,
         token_instalacao=token_instalacao,
     )
@@ -157,7 +280,7 @@ def processar_evento_webhook(evento_github: str, carga_json: dict[str, object], 
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
         repositorio=repositorio_completo,
         numero_pr=numero_pr,
-        commit_sha=commit_sha,
+        commit_sha=commit_final,
         acao_pr=acao_pr,
         arquivos_analisados=resultado_analise.arquivos_analisados,
         total_violacoes=len(resultado_analise.violacoes),
@@ -182,6 +305,7 @@ def processar_evento_webhook(evento_github: str, carga_json: dict[str, object], 
         "check_run_id": identificador_check_run,
         "arquivos_analisados": resultado_analise.arquivos_analisados,
         "total_violacoes": len(resultado_analise.violacoes),
+        "correcoes_aplicadas": correcoes_aplicadas,
         "conclusao": conclusao,
         "duracao_ms": duracao_ms,
     }

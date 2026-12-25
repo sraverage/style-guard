@@ -89,8 +89,8 @@ class ClienteGitHubApp:
 
         return arquivos_coletados
 
-    def baixar_conteudo_arquivo(self, repositorio_completo: str, caminho_arquivo: str, referencia_git: str, token_instalacao: str) -> str | None:
-        """Baixa conteudo UTF-8 de um arquivo em uma ref git especifica."""
+    def baixar_arquivo_com_sha(self, repositorio_completo: str, caminho_arquivo: str, referencia_git: str, token_instalacao: str) -> tuple[str, str] | None:
+        """Baixa conteudo UTF-8 e SHA do blob de um arquivo em uma ref git especifica."""
         caminho_codificado = urllib.parse.quote(caminho_arquivo, safe="/")
         referencia_codificada = urllib.parse.quote(referencia_git, safe="")
         try:
@@ -110,13 +110,56 @@ class ClienteGitHubApp:
         if isinstance(tamanho, int) and tamanho > MAXIMO_BYTES_CONTEUDO:
             return None
         conteudo_b64 = carga.get("content")
-        if carga.get("encoding") != "base64" or not isinstance(conteudo_b64, str):
+        sha_blob = carga.get("sha")
+        if carga.get("encoding") != "base64" or not isinstance(conteudo_b64, str) or not isinstance(sha_blob, str):
             return None
         try:
             bytes_arquivo = base64.b64decode(conteudo_b64)
-            return bytes_arquivo.decode("utf-8")
+            return bytes_arquivo.decode("utf-8"), sha_blob
         except (ValueError, UnicodeDecodeError):
             return None
+
+    def baixar_conteudo_arquivo(self, repositorio_completo: str, caminho_arquivo: str, referencia_git: str, token_instalacao: str) -> str | None:
+        """Baixa conteudo UTF-8 de um arquivo em uma ref git especifica."""
+        resultado = self.baixar_arquivo_com_sha(
+            repositorio_completo=repositorio_completo,
+            caminho_arquivo=caminho_arquivo,
+            referencia_git=referencia_git,
+            token_instalacao=token_instalacao,
+        )
+        return resultado[0] if resultado is not None else None
+
+    def obter_mensagem_commit(self, repositorio_completo: str, commit_sha: str, token_instalacao: str) -> str:
+        """Consulta a mensagem completa de um commit para evitar loops de auto-fix."""
+        carga = self._requisitar_json(
+            metodo="GET",
+            caminho_url=f"/repos/{repositorio_completo}/git/commits/{commit_sha}",
+            token_bearer=token_instalacao,
+        )
+        if not isinstance(carga, dict) or not isinstance(carga.get("message"), str):
+            return ""
+        return str(carga["message"])
+
+    def atualizar_arquivo_branch(self, repositorio_completo: str, caminho_arquivo: str, conteudo_novo: str, sha_blob_atual: str, nome_branch: str, mensagem_commit: str, token_instalacao: str) -> str:
+        """Faz commit de um arquivo corrigido diretamente na branch do PR."""
+        caminho_codificado = urllib.parse.quote(caminho_arquivo, safe="/")
+        conteudo_b64 = base64.b64encode(conteudo_novo.encode("utf-8")).decode("ascii")
+        carga = self._requisitar_json(
+            metodo="PUT",
+            caminho_url=f"/repos/{repositorio_completo}/contents/{caminho_codificado}",
+            token_bearer=token_instalacao,
+            corpo_json={
+                "message": mensagem_commit,
+                "content": conteudo_b64,
+                "sha": sha_blob_atual,
+                "branch": nome_branch,
+            },
+        )
+        commit_info = carga.get("commit") if isinstance(carga, dict) else None
+        novo_sha = commit_info.get("sha") if isinstance(commit_info, dict) else None
+        if not isinstance(novo_sha, str) or not novo_sha:
+            raise RuntimeError("Resposta invalida ao atualizar arquivo na branch do PR.")
+        return novo_sha
 
     def publicar_check_run(self, repositorio_completo: str, commit_sha: str, resultado: ResultadoAnalisePullRequest, token_instalacao: str) -> int:
         """Publica um GitHub Check Run com paginacao de ate 50 anotacoes por chamada."""

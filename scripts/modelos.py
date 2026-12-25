@@ -82,6 +82,7 @@ class ConfiguracaoStyleGuard:
     nomes_permitidos: frozenset[str] = NOMES_PERMITIDOS_PADRAO
     regras_desabilitadas: frozenset[str] = frozenset()
     diretorios_ignorados: frozenset[str] = DIRETORIOS_IGNORADOS_PADRAO
+    renomeacoes_sg006: tuple[tuple[str, str], ...] = ()
 
 
 def _extrair_conjunto_strings(dados: dict[str, object], chave: str) -> frozenset[str]:
@@ -92,6 +93,27 @@ def _extrair_conjunto_strings(dados: dict[str, object], chave: str) -> frozenset
     if not isinstance(valor_bruto, list) or not all(isinstance(item, str) for item in valor_bruto):
         raise ValueError(f"Campo '{chave}' em {NOME_ARQUIVO_CONFIGURACAO} deve ser uma lista de strings.")
     return frozenset(item.strip() for item in valor_bruto if item.strip())
+
+
+def _extrair_renomeacoes_sg006(dados: dict[str, object], origem_descricao: str) -> tuple[tuple[str, str], ...]:
+    """Extrai o mapeamento opcional [style-guard.renomeacoes_sg006] validando identificadores."""
+    secao_bruta = dados.get("renomeacoes_sg006")
+    if secao_bruta is None:
+        return ()
+    if not isinstance(secao_bruta, dict):
+        raise ValueError(f"Campo 'renomeacoes_sg006' em {origem_descricao} deve ser uma tabela chave = valor.")
+
+    pares_validados: list[tuple[str, str]] = []
+    for nome_antigo, nome_novo in sorted(secao_bruta.items()):
+        if not isinstance(nome_antigo, str) or not isinstance(nome_novo, str):
+            raise ValueError(f"Entradas de 'renomeacoes_sg006' em {origem_descricao} devem ser strings.")
+        antigo_limpo = nome_antigo.strip()
+        novo_limpo = nome_novo.strip()
+        if not antigo_limpo.isidentifier() or not novo_limpo.isidentifier():
+            raise ValueError(f"Identificador invalido em 'renomeacoes_sg006': '{antigo_limpo}' -> '{novo_limpo}'.")
+        if antigo_limpo != novo_limpo:
+            pares_validados.append((antigo_limpo, novo_limpo))
+    return tuple(pares_validados)
 
 
 def carregar_configuracao_de_toml(conteudo_toml: str, origem_descricao: str = NOME_ARQUIVO_CONFIGURACAO, regras_ignoradas_cli: tuple[str, ...] = ()) -> ConfiguracaoStyleGuard:
@@ -114,6 +136,7 @@ def carregar_configuracao_de_toml(conteudo_toml: str, origem_descricao: str = NO
         codigo.upper() for codigo in _extrair_conjunto_strings(secao_bruta, "regras_desabilitadas")
     )
     diretorios_extras = _extrair_conjunto_strings(secao_bruta, "diretorios_ignorados")
+    renomeacoes_sg006 = _extrair_renomeacoes_sg006(secao_bruta, origem_descricao)
 
     nomes_opacos_finais = (NOMES_OPACOS_PADRAO | nomes_opacos_extras) - frozenset(
         nome.lower() for nome in nomes_permitidos_extras
@@ -125,6 +148,7 @@ def carregar_configuracao_de_toml(conteudo_toml: str, origem_descricao: str = NO
         nomes_permitidos=NOMES_PERMITIDOS_PADRAO | nomes_permitidos_extras,
         regras_desabilitadas=regras_toml | regras_extras,
         diretorios_ignorados=DIRETORIOS_IGNORADOS_PADRAO | diretorios_extras,
+        renomeacoes_sg006=renomeacoes_sg006,
     )
 
 

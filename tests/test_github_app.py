@@ -16,12 +16,13 @@ import pytest
 RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ_PROJETO / "scripts"))
 
+from corretor_deterministico import aplicar_correcoes_deterministicas, corrigir_assinaturas_multilinha, corrigir_nomes_locais_mapeados
 from git_diff import extrair_linhas_alteradas_de_patch
 from github_app.analisador_pr import ArquivoPullRequest, analisar_arquivos_pull_request
 from github_app.assinatura import gerar_jwt_github_app, validar_assinatura_webhook
 from github_app.cliente_github import ClienteGitHubApp, LIMITE_ANOTACOES_CHECK_RUN
 from github_app.metricas_bigquery import RegistroExecucaoPullRequest
-from github_app.servidor import ConfiguracaoServidor, criar_classe_manipulador, processar_evento_webhook
+from github_app.servidor import ConfiguracaoServidor, MARCADOR_COMMIT_AUTOFIX, criar_classe_manipulador, processar_evento_webhook
 from modelos import ConfiguracaoStyleGuard, ViolacaoEstilo, carregar_configuracao_de_toml
 
 
@@ -201,6 +202,10 @@ def test_processar_evento_webhook_com_cliente_fake() -> None:
                 return None
             return "def exemplo(res: int) -> int:\n    return res\n"
 
+        def baixar_arquivo_com_sha(self, repositorio_completo: str, caminho_arquivo: str, referencia_git: str, token_instalacao: str) -> tuple[str, str] | None:
+            conteudo = self.baixar_conteudo_arquivo(repositorio_completo, caminho_arquivo, referencia_git, token_instalacao)
+            return (conteudo, "blob-sha-1") if conteudo is not None else None
+
         def listar_arquivos_pull_request(self, repositorio_completo: str, numero_pr: int, token_instalacao: str) -> list[dict[str, object]]:
             return [{"filename": "servico.py", "patch": "@@ -1,2 +1,2 @@\n+def exemplo(res: int) -> int:\n+    return res"}]
 
@@ -279,3 +284,157 @@ def test_servidor_http_healthz_e_webhook_hmac() -> None:
         servidor.shutdown()
         servidor.server_close()
         thread_servidor.join(timeout=5)
+
+
+def test_corrigir_assinaturas_multilinha_e_preservar_comentario() -> None:
+    codigo = "\n".join(
+        [
+            "def somar(",
+            "    valor_a: int,",
+            "    valor_b: int,",
+            ") -> int:",
+            "    return valor_a + valor_b",
+            "",
+            "async def buscar(",
+            "    identificador: str,",
+            ") -> str:",
+            "    return identificador",
+            "",
+            "def com_comentario(",
+            "    parametro: int,  # manter comentario",
+            ") -> int:",
+            "    return parametro",
+        ]
+    )
+    corrigido, alteracoes = corrigir_assinaturas_multilinha(codigo, linhas_alteradas={1, 7, 12})
+    assert "def somar(valor_a: int, valor_b: int) -> int:" in corrigido
+    assert "async def buscar(identificador: str) -> str:" in corrigido
+    assert "parametro: int,  # manter comentario" in corrigido
+    assert len(alteracoes) == 2
+
+
+def test_corrigir_nomes_locais_mapeados_respeita_parametros_e_colisoes() -> None:
+    codigo = "\n".join(
+        [
+            "class Exemplo:",
+            "    def calcular(self, res: int) -> int:",
+            "        tmp = res + 1",
+            "        idx = 2",
+            "        indice = 3",
+            "        self.tmp = tmp",
+            "        return tmp + idx + indice",
+        ]
+    )
+    config = carregar_configuracao_de_toml(
+        "\n".join(
+            [
+                "[style-guard.renomeacoes_sg006]",
+                'res = "resultado"',
+                'tmp = "valor_temporario"',
+                'idx = "indice"',
+            ]
+        )
+    )
+    resultado = aplicar_correcoes_deterministicas(Path("exemplo.py"), codigo, linhas_alteradas={3, 4}, configuracao=config)
+    assert "def calcular(self, res: int) -> int:" in resultado.codigo_corrigido
+    assert "valor_temporario = res + 1" in resultado.codigo_corrigido
+    assert "self.tmp = valor_temporario" in resultado.codigo_corrigido
+    assert "idx = 2" in resultado.codigo_corrigido
+    assert any("valor_temporario" in item for item in resultado.alteracoes_aplicadas)
+
+
+def test_webhook_autofix_commita_evita_loop_e_ignora_fork() -> None:
+    commits_criados: list[tuple[str, str, str, str]] = []
+
+    class ClienteAutoFixFake:
+        def __init__(self, mensagem_head: str) -> None:
+            self.mensagem_head = mensagem_head
+
+        def obter_token_instalacao(self, identificador_instalacao: int) -> str:
+            return "token-fake"
+
+        def baixar_conteudo_arquivo(self, repositorio_completo: str, caminho_arquivo: str, referencia_git: str, token_instalacao: str) -> str | None:
+            return None
+
+        def listar_arquivos_pull_request(self, repositorio_completo: str, numero_pr: int, token_instalacao: str) -> list[dict[str, object]]:
+            return [
+                {
+                    "filename": "modulo.py",
+                    "patch": "@@ -1,4 +1,4 @@\n+def exemplo(\n+    entrada: int,\n+) -> int:\n+    return entrada",
+                }
+            ]
+
+        def baixar_arquivo_com_sha(self, repositorio_completo: str, caminho_arquivo: str, referencia_git: str, token_instalacao: str) -> tuple[str, str] | None:
+            return ("def exemplo(\n    entrada: int,\n) -> int:\n    return entrada\n", "sha-blob-original")
+
+        def obter_mensagem_commit(self, repositorio_completo: str, commit_sha: str, token_instalacao: str) -> str:
+            return self.mensagem_head
+
+        def atualizar_arquivo_branch(self, repositorio_completo: str, caminho_arquivo: str, conteudo_novo: str, sha_blob_atual: str, nome_branch: str, mensagem_commit: str, token_instalacao: str) -> str:
+            commits_criados.append((caminho_arquivo, nome_branch, conteudo_novo, mensagem_commit))
+            return "novo-commit-sha"
+
+        def publicar_check_run(self, repositorio_completo: str, commit_sha: str, resultado: object, token_instalacao: str) -> int:
+            return 777
+
+    config_autofix = ConfiguracaoServidor(
+        identificador_app="123456",
+        chave_privada_pem="FAKE",
+        segredo_webhook="segredo",
+        projeto_gcp="proj",
+        dataset_bigquery="ds",
+        tabela_bigquery="tb",
+        porta=0,
+        auto_fix_habilitado=True,
+    )
+    carga_mesmo_repo = {
+        "action": "opened",
+        "repository": {"full_name": "sraverage/demo"},
+        "pull_request": {
+            "number": 5,
+            "head": {"sha": "sha1", "ref": "feat/teste", "repo": {"full_name": "sraverage/demo"}},
+        },
+        "installation": {"id": 99},
+    }
+    status_ok, resposta_ok = processar_evento_webhook(
+        evento_github="pull_request",
+        carga_json=carga_mesmo_repo,
+        configuracao_servidor=config_autofix,
+        cliente_github=ClienteAutoFixFake("feat: codigo inicial"),
+        registrador_metricas=lambda registro: True,
+    )
+    assert status_ok == 200
+    assert resposta_ok["conclusao"] == "success"
+    assert resposta_ok["total_violacoes"] == 0
+    assert len(commits_criados) == 1
+    assert "def exemplo(entrada: int) -> int:" in commits_criados[0][2]
+    assert MARCADOR_COMMIT_AUTOFIX in commits_criados[0][3]
+
+    # Evita loop quando o HEAD ja e um commit de auto-fix
+    processar_evento_webhook(
+        evento_github="pull_request",
+        carga_json=carga_mesmo_repo,
+        configuracao_servidor=config_autofix,
+        cliente_github=ClienteAutoFixFake(f"style: correcao {MARCADOR_COMMIT_AUTOFIX}"),
+        registrador_metricas=lambda registro: True,
+    )
+    assert len(commits_criados) == 1
+
+    # Nunca tenta commitar em PR vindo de fork externo
+    carga_fork = {
+        "action": "opened",
+        "repository": {"full_name": "sraverage/demo"},
+        "pull_request": {
+            "number": 6,
+            "head": {"sha": "sha2", "ref": "feat/fork", "repo": {"full_name": "terceiro/demo"}},
+        },
+        "installation": {"id": 99},
+    }
+    processar_evento_webhook(
+        evento_github="pull_request",
+        carga_json=carga_fork,
+        configuracao_servidor=config_autofix,
+        cliente_github=ClienteAutoFixFake("feat: vindo de fork"),
+        registrador_metricas=lambda registro: True,
+    )
+    assert len(commits_criados) == 1
