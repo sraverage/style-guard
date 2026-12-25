@@ -43,3 +43,7 @@ style-guard --diff --format json
 - `0`: nenhuma violacao encontrada.
 - `1`: uma ou mais violacoes detectadas.
 - `2`: erro de argumento, caminho inexistente ou repositorio git invalido.
+
+## Manutencao de Regras (Aviso para IAs)
+
+Este repositorio tambem alimenta o GitHub App em producao no Cloud Run (auto-deploy a cada push na `main`). Ao alterar regras ou adicionar auto-correcoes deterministicas, consulte `AGENTS.md` na raiz do repositorio e garanta `pytest -v` verde antes do merge.

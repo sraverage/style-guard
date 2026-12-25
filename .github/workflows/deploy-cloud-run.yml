@@ -1,0 +1,87 @@
+name: Deploy Cloud Run (style-guard GitHub App)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  PROJECT_ID: projeto-3-518721
+  REGION: us-east1
+  REPOSITORY: style-guard
+  IMAGE_NAME: github-app
+  SERVICE_NAME: style-guard-github-app
+  RUNTIME_SA: sa-style-guard-app@projeto-3-518721.iam.gserviceaccount.com
+  BUILDER_SA: sa-style-guard-builder@projeto-3-518721.iam.gserviceaccount.com
+  WIF_PROVIDER: projects/427564778537/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
+
+jobs:
+  test:
+    name: Testes e Auto-Auditoria
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar pytest e symlink local style-guard
+        run: |
+          python -m pip install --upgrade pip pytest
+          mkdir -p "$HOME/.local/bin"
+          chmod +x scripts/style_guard.py
+          ln -sfn "$PWD/scripts/style_guard.py" "$HOME/.local/bin/style-guard"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Executar suite pytest e auto-auditoria
+        run: pytest -v
+
+  deploy:
+    name: Build e Deploy no Cloud Run
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Autenticar no GCP via Workload Identity (OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.BUILDER_SA }}
+
+      - name: Configurar gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Autenticar Docker no Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
+      - name: Build e Push da imagem Docker
+        run: |
+          IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPOSITORY}/${IMAGE_NAME}:${GITHUB_SHA}"
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+
+      - name: Deploy no Cloud Run (escala a zero + auto-fix ativo)
+        run: |
+          IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPOSITORY}/${IMAGE_NAME}:${GITHUB_SHA}"
+          gcloud run deploy "$SERVICE_NAME" \
+            --project="$PROJECT_ID" \
+            --image="$IMAGE_URI" \
+            --region="$REGION" \
+            --platform=managed \
+            --allow-unauthenticated \
+            --min-instances=0 \
+            --max-instances=3 \
+            --memory=256Mi \
+            --cpu=1 \
+            --service-account="$RUNTIME_SA" \
+            --update-env-vars="GCP_PROJECT_ID=${PROJECT_ID},BIGQUERY_DATASET=style_guard_metrics,BIGQUERY_TABLE=execucoes_pr,AUTO_FIX_ENABLED=true" \
+            --set-secrets="GITHUB_PRIVATE_KEY=github-app-private-key:latest,GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest"
