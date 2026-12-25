@@ -1,3 +1,6 @@
+options:
+  logging: CLOUD_LOGGING_ONLY
+
 substitutions:
   _REGION: us-east1
   _REPOSITORY: style-guard
@@ -36,7 +39,7 @@ steps:
       - --memory=256Mi
       - --cpu=1
       - --service-account=${_SERVICE_ACCOUNT}
-      - --set-env-vars=GCP_PROJECT_ID=${PROJECT_ID},BIGQUERY_DATASET=${_BIGQUERY_DATASET},BIGQUERY_TABLE=${_BIGQUERY_TABLE}
+      - --update-env-vars=GCP_PROJECT_ID=${PROJECT_ID},BIGQUERY_DATASET=${_BIGQUERY_DATASET},BIGQUERY_TABLE=${_BIGQUERY_TABLE}
       - --set-secrets=GITHUB_PRIVATE_KEY=github-app-private-key:latest,GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest
 
 images:
