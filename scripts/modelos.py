@@ -94,23 +94,17 @@ def _extrair_conjunto_strings(dados: dict[str, object], chave: str) -> frozenset
     return frozenset(item.strip() for item in valor_bruto if item.strip())
 
 
-def carregar_configuracao(diretorio_raiz: Path, regras_ignoradas_cli: tuple[str, ...] = ()) -> ConfiguracaoStyleGuard:
-    """Carrega configuracao de .style-guard.toml (se existir) combinada com flags da CLI."""
-    caminho_config = diretorio_raiz / NOME_ARQUIVO_CONFIGURACAO
-    regras_cli = frozenset(codigo.strip().upper() for codigo in regras_ignoradas_cli if codigo.strip())
-
-    if not caminho_config.is_file():
-        return ConfiguracaoStyleGuard(regras_desabilitadas=regras_cli)
-
-    conteudo_bytes = caminho_config.read_bytes()
-    dados_toml = tomllib.loads(conteudo_bytes.decode("utf-8"))
+def carregar_configuracao_de_toml(conteudo_toml: str, origem_descricao: str = NOME_ARQUIVO_CONFIGURACAO, regras_ignoradas_cli: tuple[str, ...] = ()) -> ConfiguracaoStyleGuard:
+    """Carrega configuracao a partir de texto TOML combinada com regras ignoradas extras."""
+    regras_extras = frozenset(codigo.strip().upper() for codigo in regras_ignoradas_cli if codigo.strip())
+    dados_toml = tomllib.loads(conteudo_toml)
     secao_bruta = dados_toml.get("style-guard", dados_toml)
     if not isinstance(secao_bruta, dict):
-        raise ValueError(f"Secao de configuracao invalida em {caminho_config}.")
+        raise ValueError(f"Secao de configuracao invalida em {origem_descricao}.")
 
     linhas_minimas = secao_bruta.get("linhas_minimas_duplicacao", LINHAS_MINIMAS_DUPLICACAO)
     if not isinstance(linhas_minimas, int) or isinstance(linhas_minimas, bool) or linhas_minimas < 2:
-        raise ValueError(f"Campo 'linhas_minimas_duplicacao' em {caminho_config} deve ser inteiro >= 2.")
+        raise ValueError(f"Campo 'linhas_minimas_duplicacao' em {origem_descricao} deve ser inteiro >= 2.")
 
     nomes_opacos_extras = frozenset(
         nome.lower() for nome in _extrair_conjunto_strings(secao_bruta, "nomes_opacos_proibidos")
@@ -129,6 +123,22 @@ def carregar_configuracao(diretorio_raiz: Path, regras_ignoradas_cli: tuple[str,
         linhas_minimas_duplicacao=linhas_minimas,
         nomes_opacos_proibidos=nomes_opacos_finais,
         nomes_permitidos=NOMES_PERMITIDOS_PADRAO | nomes_permitidos_extras,
-        regras_desabilitadas=regras_toml | regras_cli,
+        regras_desabilitadas=regras_toml | regras_extras,
         diretorios_ignorados=DIRETORIOS_IGNORADOS_PADRAO | diretorios_extras,
+    )
+
+
+def carregar_configuracao(diretorio_raiz: Path, regras_ignoradas_cli: tuple[str, ...] = ()) -> ConfiguracaoStyleGuard:
+    """Carrega configuracao de .style-guard.toml (se existir) combinada com flags da CLI."""
+    caminho_config = diretorio_raiz / NOME_ARQUIVO_CONFIGURACAO
+    regras_cli = frozenset(codigo.strip().upper() for codigo in regras_ignoradas_cli if codigo.strip())
+
+    if not caminho_config.is_file():
+        return ConfiguracaoStyleGuard(regras_desabilitadas=regras_cli)
+
+    conteudo_toml = caminho_config.read_bytes().decode("utf-8")
+    return carregar_configuracao_de_toml(
+        conteudo_toml=conteudo_toml,
+        origem_descricao=str(caminho_config),
+        regras_ignoradas_cli=regras_ignoradas_cli,
     )
