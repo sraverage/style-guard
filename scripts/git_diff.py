@@ -34,6 +34,47 @@ def obter_raiz_repositorio_git(diretorio_inicial: Path) -> Path:
     return Path(saida.strip()).resolve()
 
 
+def _extrair_faixa_hunk(linha_hunk: str) -> range | None:
+    """Converte um cabecalho de hunk @@ em um intervalo de linhas adicionadas/modificadas."""
+    correspondencia = PADRAO_HUNK_GIT.match(linha_hunk)
+    if correspondencia is None:
+        return None
+
+    inicio = int(correspondencia.group(1))
+    quantidade_texto = correspondencia.group(2)
+    quantidade = 1 if quantidade_texto is None else int(quantidade_texto)
+    if quantidade <= 0:
+        return None
+    return range(inicio, inicio + quantidade)
+
+
+def extrair_linhas_alteradas_de_patch(texto_patch: str) -> set[int]:
+    """Extrai numeros de linhas adicionadas/modificadas (lado novo) de um patch unificado."""
+    linhas_alteradas: set[int] = set()
+    linha_atual: int | None = None
+
+    for linha in texto_patch.splitlines():
+        if linha.startswith("@@ "):
+            faixa = _extrair_faixa_hunk(linha)
+            linha_atual = faixa.start if faixa is not None else None
+            continue
+
+        if linha_atual is None:
+            continue
+
+        if linha.startswith("+") and not linha.startswith("+++"):
+            linhas_alteradas.add(linha_atual)
+            linha_atual += 1
+        elif linha.startswith("-") and not linha.startswith("---"):
+            continue
+        elif linha.startswith("\\"):
+            continue
+        else:
+            linha_atual += 1
+
+    return linhas_alteradas
+
+
 def _parsear_diff_unificado(saida_diff: str, raiz_git: Path) -> dict[Path, set[int]]:
     """Extrai o mapa de arquivo -> conjunto de linhas adicionadas/modificadas do diff."""
     linhas_por_arquivo: dict[Path, set[int]] = {}
@@ -53,16 +94,9 @@ def _parsear_diff_unificado(saida_diff: str, raiz_git: Path) -> dict[Path, set[i
         if arquivo_atual is None or not linha.startswith("@@ "):
             continue
 
-        correspondencia = PADRAO_HUNK_GIT.match(linha)
-        if correspondencia is None:
-            continue
-
-        inicio = int(correspondencia.group(1))
-        quantidade_texto = correspondencia.group(2)
-        quantidade = 1 if quantidade_texto is None else int(quantidade_texto)
-        if quantidade <= 0:
-            continue
-        linhas_por_arquivo[arquivo_atual].update(range(inicio, inicio + quantidade))
+        faixa_hunk = _extrair_faixa_hunk(linha)
+        if faixa_hunk is not None:
+            linhas_por_arquivo[arquivo_atual].update(faixa_hunk)
 
     return linhas_por_arquivo
 

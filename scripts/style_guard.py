@@ -24,7 +24,7 @@ from regras_genericas import verificar_arquivo_nao_python, verificar_duplicacao_
 from regras_python import verificar_arquivo_python
 
 
-def _arquivo_suportado(caminho_arquivo: Path, configuracao: ConfiguracaoStyleGuard) -> bool:
+def arquivo_suportado(caminho_arquivo: Path, configuracao: ConfiguracaoStyleGuard) -> bool:
     """Verifica extensao suportada e se o arquivo nao esta em diretorio ignorado."""
     if caminho_arquivo.suffix.lower() not in EXTENSOES_SUPORTADAS:
         return False
@@ -39,7 +39,7 @@ def _coletar_arquivos_alvo(caminhos_entrada: list[Path], configuracao: Configura
         if not caminho_resolvido.exists():
             raise FileNotFoundError(f"Caminho nao encontrado: {caminho}")
         if caminho_resolvido.is_file():
-            if _arquivo_suportado(caminho_resolvido, configuracao):
+            if arquivo_suportado(caminho_resolvido, configuracao):
                 arquivos_encontrados.add(caminho_resolvido)
             continue
 
@@ -49,7 +49,7 @@ def _coletar_arquivos_alvo(caminhos_entrada: list[Path], configuracao: Configura
             )
             for nome_arquivo in nomes_arquivos:
                 candidato = Path(raiz_atual) / nome_arquivo
-                if _arquivo_suportado(candidato, configuracao):
+                if arquivo_suportado(candidato, configuracao):
                     arquivos_encontrados.add(candidato.resolve())
 
     return sorted(arquivos_encontrados)
@@ -197,7 +197,7 @@ def main(argumentos_cli: list[str] | None = None) -> int:
         if opcoes.diff or opcoes.staged:
             mapa_git = obter_linhas_alteradas_git(diretorio_atual, apenas_staged=opcoes.staged)
             arquivos_alvo = sorted(
-                caminho for caminho in mapa_git if caminho.exists() and _arquivo_suportado(caminho, configuracao)
+                caminho for caminho in mapa_git if caminho.exists() and arquivo_suportado(caminho, configuracao)
             )
             violacoes_brutas = _analisar_arquivos(
                 arquivos_alvo,
