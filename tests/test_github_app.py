@@ -245,7 +245,7 @@ def test_servidor_http_healthz_e_webhook_hmac() -> None:
     thread_servidor = threading.Thread(target=servidor.serve_forever, daemon=True)
     thread_servidor.start()
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{porta_local}/healthz", timeout=5) as resposta_health:
+        with urllib.request.urlopen(f"http://127.0.0.1:{porta_local}/health", timeout=5) as resposta_health:
             assert resposta_health.status == 200
             dados_health = json.loads(resposta_health.read().decode("utf-8"))
             assert dados_health["status"] == "ok"

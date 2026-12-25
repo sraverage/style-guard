@@ -204,8 +204,8 @@ def criar_classe_manipulador(configuracao_servidor: ConfiguracaoServidor) -> typ
         """Atende endpoints /healthz e /webhook do GitHub App."""
 
         def do_GET(self) -> None:
-            """Responde ao health check do Cloud Run."""
-            if self.path == "/healthz":
+            """Responde ao health check (/health no Cloud Run ou /healthz local)."""
+            if self.path in ("/health", "/healthz"):
                 _enviar_resposta_json(self, 200, {"status": "ok", "servico": "style-guard-github-app"})
                 return
             _enviar_resposta_json(self, 404, {"erro": "rota nao encontrada"})
